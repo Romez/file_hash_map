@@ -218,17 +218,20 @@ public:
         assert(h.keys_cap() < keys_cap);
         auto all_keys = get_keys();
 
-        if (ftruncate(fd, keys_cap) == -1) {
+        size_t old_size = h.keys_cap() * sizeof(Key);
+        size_t new_size = keys_cap * sizeof(Key);
+
+        if (ftruncate(fd, new_size) == -1) {
             throw std::system_error(errno, std::generic_category(), "keys ftruncate");
         }
 
-        void* data = mremap(keys, h.keys_cap(), keys_cap, MREMAP_MAYMOVE);
+        void* data = mremap(keys, old_size, new_size, MREMAP_MAYMOVE);
         if (data == MAP_FAILED) {
             throw std::system_error(errno, std::generic_category(), "keys mremap");
         }
         keys = static_cast<Key*>(data);
 
-        std::memset(data, 0, keys_cap);
+        std::memset(data, 0, new_size);
         h.set_keys_cap(keys_cap);
         h.reset_keys_size();
     }
