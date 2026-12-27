@@ -21,8 +21,7 @@ void ensure_dir(std::string_view dir_path) {
 int ensure_file(std::string_view file_path) {
     int fd = open(file_path.data(), O_RDWR | O_CREAT, 0644);
     if (fd == -1) {
-        perror("ERROR: open file");
-        exit(1);
+        throw std::system_error(errno, std::generic_category(), "ensure file");
     }
 
     return fd;
@@ -31,8 +30,7 @@ int ensure_file(std::string_view file_path) {
 size_t get_file_size(int fd) {
     struct stat st{};
     if (fstat(fd, &st) == -1) {
-        std::perror("ERROR: fstat");
-        exit(1);
+        throw std::system_error(errno, std::generic_category(), "get_file_size");
     }
 
     return st.st_size;
@@ -42,8 +40,7 @@ size_t ensure_file_size(int fd, size_t expected_size) {
     size_t actual_size = get_file_size(fd);
     if (actual_size < expected_size) {
         if (ftruncate(fd, expected_size) == -1) {
-            perror("ERROR: ftruncate");
-            exit(1);
+            throw std::system_error(errno, std::generic_category(), "ensure_file_size");
         }
         actual_size = expected_size;
     }
@@ -61,11 +58,12 @@ struct Header {
 enum class KeyStatus {
     Unused,
     Used,
-    Deleted,
+    // Deleted,
 };
 
 struct Key {
     KeyStatus status;
+    size_t hash;
     size_t key_off;
     size_t val_off;
 };
@@ -82,8 +80,7 @@ public:
         size_t header_size = ensure_file_size(fd, sizeof(Header));
         void* data = mmap(NULL, header_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (data == MAP_FAILED) {
-            perror("ERROR: header mmap");
-            exit(1);
+            throw std::system_error(errno, std::generic_category(), "mmap header");
         }
 
         h = static_cast<Header*>(data);
@@ -99,10 +96,6 @@ public:
 
     size_t keys_size() {
         return h->keys_size;
-    }
-
-    void reset_keys_size() {
-        h->keys_size = 0;
     }
 
     void set_keys_cap(size_t cap) {
@@ -136,19 +129,27 @@ private:
     int fd;
     Key* keys;
 
-    size_t get_index(std::string_view key) {
-        return std::hash<std::string_view>{}(key) % h.keys_cap();
+    size_t get_hash(std::string_view key) {
+        return std::hash<std::string_view>{}(key);
     }
 
-    size_t get_unused_index(std::string_view key) {
+    size_t get_index(std::string_view key) {
+        return get_hash(key) % h.keys_cap();
+    }
+
+    Key get_key_at(size_t index) {
+        return *(keys + index);
+    }
+
+    size_t get_unused_index(size_t hash) {
         assert(h.keys_size() < h.keys_cap());
-        size_t index = get_index(key);
+        size_t index = hash % h.keys_cap();
         do {
             Key* k = (Key*)(keys + index);
             if (k->status == KeyStatus::Unused) {
                 return index;
             }
-            index = (index + 1) % h.keys_cap();
+            index = (index + 1) % h.keys_cap(); // linear probing
         } while(true);
     }
 public:
@@ -164,8 +165,7 @@ public:
 
         void* data = mmap(NULL, h.keys_cap() * sizeof(Key), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (data == MAP_FAILED) {
-            perror("ERROR: keys mmap");
-            exit(1);
+            throw std::system_error(errno, std::generic_category(), "mmap keys");
         }
         keys = static_cast<Key*>(data);
     }
@@ -173,9 +173,11 @@ public:
     void add(std::string_view key, size_t key_off, size_t val_off) {
         assert(h.keys_size() < h.keys_cap());
 
-        size_t index = get_unused_index(key);
+        size_t hash = get_hash(key);
+
+        size_t index = get_unused_index(hash);
         // std::printf("INFO: Add key %s at index: %ld, keys cap %ld\n", key.c_str(), index, h.keys_cap());
-        auto k = Key{KeyStatus::Used, key_off, val_off};
+        auto k = Key{KeyStatus::Used, hash, key_off, val_off};
 
         std::memcpy(keys + index, &k, sizeof(Key));
         h.inc_keys();
@@ -183,30 +185,44 @@ public:
 
     void update_key_at(size_t index, size_t val_off) {
         Key* old_key = keys + index;
-        auto k = Key{KeyStatus::Used, old_key->key_off, val_off};
+        auto k = Key{KeyStatus::Used, old_key->hash, old_key->key_off, val_off};
         std::memcpy(keys + index, &k, sizeof(Key));
     }
 
     std::optional<Key> get(std::string_view key) {
-        size_t index = get_index(key);
-        Key* k = keys + index;
-        if (k->status == KeyStatus::Used) {
-            return *k;
+        size_t hash = get_hash(key);
+
+        size_t index = hash % h.keys_cap();
+        Key k = get_key_at(index++);
+
+        while(k.hash != hash) {
+            if (k.status != KeyStatus::Used) {
+                return std::nullopt;
+            }
+            k = get_key_at(index++);
         }
-        return std::nullopt;
+        return k;
     }
 
     std::optional<Key> get(std::string_view key, size_t skip) {
-        size_t index = (get_index(key) + skip) % h.keys_cap();
-        Key* k = keys + index;
-        if (k->status == KeyStatus::Used) {
-            return *k;
+        size_t hash = get_hash(key);
+        size_t index = (hash + skip) % h.keys_cap();
+
+        Key k = get_key_at(index++);
+
+        while(k.hash != hash) {
+            if (k.status != KeyStatus::Used) {
+                return std::nullopt;
+            }
+            k = get_key_at(index++);
         }
-        return std::nullopt;
+        return k;
     }
 
     std::optional<std::pair<size_t, Key>> get_with_index(std::string_view key, size_t skip) {
-        size_t index = (get_index(key) + skip) % h.keys_cap();
+        size_t hash = get_hash(key);
+
+        size_t index = (hash + skip) % h.keys_cap();
         Key* k = keys + index;
         if (k->status == KeyStatus::Used) {
             return std::make_pair(index, *k);
@@ -231,9 +247,17 @@ public:
         }
         keys = static_cast<Key*>(data);
 
-        std::memset(data, 0, new_size);
         h.set_keys_cap(keys_cap);
-        h.reset_keys_size();
+        std::memset(data, 0, new_size);
+
+        for (auto k : all_keys) {
+            size_t index = get_unused_index(k.hash);
+            // std::printf("INFO: Add key %s at index: %ld, keys cap %ld\n", key.c_str(), index, h.keys_cap());
+            auto key = Key{KeyStatus::Used, k.hash, k.key_off, k.val_off};
+
+            std::memcpy(keys + index, &key, sizeof(Key));
+            // ks.add(vs.get_by_off(k.key_off), k.key_off, k.val_off);
+        }
     }
 
     std::vector<Key> get_keys() {
@@ -267,8 +291,7 @@ public:
 
         void* data = mmap(NULL, h.vals_cap(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (data == MAP_FAILED) {
-            perror("ERROR: vals mmap");
-            exit(1);
+            throw std::system_error(errno, std::generic_category(), "vals mmap");
         }
         vals = static_cast<char*>(data);
     }
@@ -340,11 +363,7 @@ public:
         else {
             size_t key_cap_needed = h.keys_size() + 1;
             if (h.keys_cap() <= key_cap_needed) {
-                auto all_keys = ks.get_keys();
                 ks.expand(key_cap_needed * 2);
-                for (auto k : all_keys) {
-                    ks.add(vs.get_by_off(k.key_off), k.key_off, k.val_off);
-                }
             }
 
             size_t key_off = vs.add(key);
@@ -388,18 +407,18 @@ int main() {
     ensure_dir(hash_dir);
     auto cache = FileHash(hash_dir);
 
-    // cache.set("a", "b");
-    // cache.set("c", "d");
-    // cache.set("e", "f");
-    // cache.set("foo", "bar");
-    // cache.set("n^3+5lm+4m^2+l^12", "n^3+5lm+4m^2+l^12");
+    cache.set("a", "b");
+    cache.set("c", "d");
+    cache.set("e", "f");
+    cache.set("foo", "bar");
+    cache.set("n^3+5lm+4m^2+l^12", "n^3+5lm+4m^2+l^12");
 
-    auto val = cache.get_val("c");
-    std::printf("Key: %s, Val: %s\n", "c", val ? val->data() : "not found");
+    // auto val = cache.get_val("c");
+    // std::printf("Key: %s, Val: %s\n", "c", val ? val->data() : "not found");
 
-    // for (auto [k, v] : cache.get_all()) {
-    //     std::printf("key: %s = %s\n", k.data(), v.data());
-    // }
+    for (auto [k, v] : cache.get_all()) {
+        std::printf("key: %s = %s\n", k.data(), v.data());
+    }
 
     return 0;
 }
