@@ -9,8 +9,12 @@
 #include <cassert>
 #include <optional>
 
-size_t init_keys_cap = 2;
-size_t init_vals_cap = 4; // bytes
+
+const size_t init_keys_cap = 2;
+const size_t init_vals_cap = 4; // bytes
+
+static_assert(init_keys_cap > 0);
+static_assert(init_vals_cap > 0);
 
 void ensure_dir(std::string_view dir_path) {
     if (std::filesystem::create_directories(dir_path)) {
@@ -133,24 +137,49 @@ private:
         return std::hash<std::string_view>{}(key);
     }
 
-    size_t get_index(std::string_view key) {
-        return get_hash(key) % h.keys_cap();
-    }
-
-    Key get_key_at(size_t index) {
-        return *(keys + index);
+    Key* at(size_t index) {
+        return keys + index;
     }
 
     size_t get_unused_index(size_t hash) {
         assert(h.keys_size() < h.keys_cap());
         size_t index = hash % h.keys_cap();
         do {
-            Key* k = (Key*)(keys + index);
-            if (k->status == KeyStatus::Unused) {
+            Key k = keys[index];
+            if (k.status == KeyStatus::Unused) {
                 return index;
             }
             index = (index + 1) % h.keys_cap(); // linear probing
         } while(true);
+    }
+
+    void expand(size_t keys_cap) {
+        assert(h.keys_cap() < keys_cap);
+        std::vector<Key> all_keys = get_keys();
+
+        size_t old_size = h.keys_cap() * sizeof(Key);
+        size_t new_size = keys_cap * sizeof(Key);
+
+        if (ftruncate(fd, new_size) == -1) {
+            throw std::system_error(errno, std::generic_category(), "keys ftruncate");
+        }
+
+        void* data = mremap(keys, old_size, new_size, MREMAP_MAYMOVE);
+        if (data == MAP_FAILED) {
+            throw std::system_error(errno, std::generic_category(), "keys mremap");
+        }
+        keys = static_cast<Key*>(data);
+
+        h.set_keys_cap(keys_cap);
+        std::memset(data, 0, new_size);
+
+        for (auto k : all_keys) {
+            size_t index = get_unused_index(k.hash);
+            // std::printf("INFO: Add key %s at index: %ld, keys cap %ld\n", key.c_str(), index, h.keys_cap());
+            auto key = Key{KeyStatus::Used, k.hash, k.key_off, k.val_off};
+
+            std::memcpy(keys + index, &key, sizeof(Key));
+        }
     }
 public:
     FileKeys(const std::string dir, FileHeader& _h) : h(_h) {
@@ -183,92 +212,36 @@ public:
         h.inc_keys();
     }
 
-    void update_key_at(size_t index, size_t val_off) {
-        Key* old_key = keys + index;
-        auto k = Key{KeyStatus::Used, old_key->hash, old_key->key_off, val_off};
-        std::memcpy(keys + index, &k, sizeof(Key));
+    std::vector<Key> get_keys() {
+        std::vector<Key> result;
+        for (size_t i = 0; i < h.keys_cap(); ++i) {
+            Key k = keys[i];
+            if (k.status == KeyStatus::Used) {
+                result.push_back(k);
+            }
+        }
+        return result;
     }
 
-    std::optional<Key> get(std::string_view key) {
+    template <typename T>
+    std::optional<Key*> find(std::string_view key, T is_same_key) {
         size_t hash = get_hash(key);
-
         size_t index = hash % h.keys_cap();
-        Key k = get_key_at(index++);
-
-        while(k.hash != hash) {
-            if (k.status != KeyStatus::Used) {
-                return std::nullopt;
+        auto k = at(index);
+        while(k->status == KeyStatus::Used) {
+            if (k->hash == hash && is_same_key(k)) {
+                return k;
             }
-            k = get_key_at(index++);
-        }
-        return k;
-    }
-
-    std::optional<Key> get(std::string_view key, size_t skip) {
-        size_t hash = get_hash(key);
-        size_t index = (hash + skip) % h.keys_cap();
-
-        Key k = get_key_at(index++);
-
-        while(k.hash != hash) {
-            if (k.status != KeyStatus::Used) {
-                return std::nullopt;
-            }
-            k = get_key_at(index++);
-        }
-        return k;
-    }
-
-    std::optional<std::pair<size_t, Key>> get_with_index(std::string_view key, size_t skip) {
-        size_t hash = get_hash(key);
-
-        size_t index = (hash + skip) % h.keys_cap();
-        Key* k = keys + index;
-        if (k->status == KeyStatus::Used) {
-            return std::make_pair(index, *k);
+            index = (index + 1) % h.keys_cap();
+            k = at(index);
         }
         return std::nullopt;
     }
 
-    void expand(size_t keys_cap) {
-        assert(h.keys_cap() < keys_cap);
-        auto all_keys = get_keys();
-
-        size_t old_size = h.keys_cap() * sizeof(Key);
-        size_t new_size = keys_cap * sizeof(Key);
-
-        if (ftruncate(fd, new_size) == -1) {
-            throw std::system_error(errno, std::generic_category(), "keys ftruncate");
+    void ensure_cap(size_t cap_needed) {
+        if (h.keys_cap() <= cap_needed) {
+            expand(cap_needed * 2);
         }
-
-        void* data = mremap(keys, old_size, new_size, MREMAP_MAYMOVE);
-        if (data == MAP_FAILED) {
-            throw std::system_error(errno, std::generic_category(), "keys mremap");
-        }
-        keys = static_cast<Key*>(data);
-
-        h.set_keys_cap(keys_cap);
-        std::memset(data, 0, new_size);
-
-        for (auto k : all_keys) {
-            size_t index = get_unused_index(k.hash);
-            // std::printf("INFO: Add key %s at index: %ld, keys cap %ld\n", key.c_str(), index, h.keys_cap());
-            auto key = Key{KeyStatus::Used, k.hash, k.key_off, k.val_off};
-
-            std::memcpy(keys + index, &key, sizeof(Key));
-            // ks.add(vs.get_by_off(k.key_off), k.key_off, k.val_off);
-        }
-    }
-
-    std::vector<Key> get_keys() {
-        std::vector<Key> result;
-        for (size_t i = 0; i < h.keys_cap(); ++i) {
-            Key* k = keys + i;
-            if (k->status == KeyStatus::Used) {
-                result.push_back(*k);
-            }
-        }
-        return result;
     }
 };
 
@@ -277,6 +250,22 @@ private:
     FileHeader& h;
     int fd;
     char* vals;
+
+    void expand(size_t vals_cap) {
+        assert(h.vals_cap() < vals_cap);
+        if (ftruncate(fd, vals_cap) == -1) {
+            throw std::system_error(errno, std::generic_category(), "vals ftruncate");
+        }
+
+        void* data = mremap(vals, h.vals_cap(), vals_cap, MREMAP_MAYMOVE);
+        if (data == MAP_FAILED) {
+            throw std::system_error(errno, std::generic_category(), "vals mremap");
+        }
+
+        vals = static_cast<char*>(data);
+
+        h.set_vals_cap(vals_cap);
+    }
 public:
     FileVals(const std::string dir, FileHeader& _h) : h(_h) {
         std::string file_path = dir + "/vals.bin";
@@ -308,20 +297,10 @@ public:
         return val_off;
     }
 
-    void expand(size_t vals_cap) {
-        assert(h.vals_cap() < vals_cap);
-        if (ftruncate(fd, vals_cap) == -1) {
-            throw std::system_error(errno, std::generic_category(), "vals ftruncate");
+    void ensure_cap(size_t val_cap_needed) {
+        if (h.vals_cap() < val_cap_needed) {
+            expand(val_cap_needed * 2);
         }
-
-        void* data = mremap(vals, h.vals_cap(), vals_cap, MREMAP_MAYMOVE);
-        if (data == MAP_FAILED) {
-            throw std::system_error(errno, std::generic_category(), "vals mremap");
-        }
-
-        vals = static_cast<char*>(data);
-
-        h.set_vals_cap(vals_cap);
     }
 
     std::string_view get_by_off(size_t off) {
@@ -334,37 +313,23 @@ private:
     FileHeader h;
     FileKeys ks;
     FileVals vs;
-
-    std::optional<size_t> get_key_index(std::string_view key) {
-        size_t skip = 0;
-        auto p = ks.get_with_index(key, skip++);
-        while(p) {
-            if (key == vs.get_by_off(p->second.key_off)) {
-                return p->first;
-            }
-            p = ks.get_with_index(key, skip++);
-        }
-        return std::nullopt;
-    }
 public:
     FileHash(const std::string& dir) : h(dir), ks(dir, h), vs(dir, h) {}
 
     void set(const std::string& key, const std::string& val) {
         size_t val_cap_needed = h.vals_size() + key.size() + val.size() + 2;
+        vs.ensure_cap(val_cap_needed);
 
-        if (h.vals_cap() < val_cap_needed) {
-            vs.expand(val_cap_needed);
-        }
-        auto index = get_key_index(key);
-        if (index) {
+        auto k = ks.find(key, [key, this](Key* k) {
+            return key == vs.get_by_off(k->key_off);
+        });
+        if (k) {
             size_t val_off = vs.add(val);
-            ks.update_key_at(*index, val_off);
+            (*k)->val_off = val_off;
         }
         else {
             size_t key_cap_needed = h.keys_size() + 1;
-            if (h.keys_cap() <= key_cap_needed) {
-                ks.expand(key_cap_needed * 2);
-            }
+            ks.ensure_cap(key_cap_needed);
 
             size_t key_off = vs.add(key);
             size_t val_off = vs.add(val);
@@ -374,20 +339,19 @@ public:
     }
 
     std::optional<std::string_view> get_val(std::string_view key) {
-        size_t skip = 0;
-        auto k = ks.get(key, skip++);
-        while(k) {
-            if (key == vs.get_by_off(k->key_off)) {
-                return vs.get_by_off(k->val_off);
-            }
-            k = ks.get(key, skip++);
+        auto k = ks.find(key, [key, this](Key* k) {
+            return key == vs.get_by_off(k->key_off);
+        });
+        if (k) {
+            return vs.get_by_off((*k)->val_off);
         }
+
         return std::nullopt;
     }
 
     std::vector<std::string_view> get_keys() {
         std::vector<std::string_view> result;
-        for (auto k : ks.get_keys()) {
+        for (const auto& k : ks.get_keys()) {
             result.push_back(vs.get_by_off(k.key_off));
         }
         return result;
@@ -395,8 +359,9 @@ public:
 
     std::vector<std::pair<std::string_view, std::string_view>> get_all() {
         std::vector<std::pair<std::string_view, std::string_view>> result;
-        for (auto k : ks.get_keys()) {
-            result.push_back(std::make_pair(vs.get_by_off(k.key_off), vs.get_by_off(k.val_off)));
+        for (const auto& k : ks.get_keys()) {
+            auto kv = std::make_pair(vs.get_by_off(k.key_off), vs.get_by_off(k.val_off));
+            result.push_back(std::move(kv));
         }
         return result;
     }
