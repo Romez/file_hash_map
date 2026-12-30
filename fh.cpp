@@ -9,6 +9,7 @@
 #include <cassert>
 #include <optional>
 
+
 struct Header {
     size_t keys_cap;
     size_t keys_size;
@@ -30,7 +31,7 @@ struct Key {
     size_t val_off;
 };
 
-const size_t init_keys_cap = 128; // 4096 / sizeof(Key) depends on key size
+const size_t init_keys_cap = 128; // 4096 / sizeof(Key)
 const size_t init_vals_cap = 4096; // bytes
 
 static_assert(init_keys_cap > 0);
@@ -87,10 +88,10 @@ public:
         }
 
         h = static_cast<Header*>(data);
-        std::printf("Header: keys cap: %ld\n", h->keys_cap );
-        std::printf("Header: keys size: %ld\n", h->keys_size );
-        std::printf("Header: values cap: %ld\n", h->vals_cap);
-        std::printf("Header: values size: %ld\n", h->vals_size);
+        std::printf("INFO: keys cap: %ld\n", h->keys_cap );
+        std::printf("INFO: keys size: %ld\n", h->keys_size );
+        std::printf("INFO: values cap: %ld\n", h->vals_cap);
+        std::printf("INFO: values size: %ld\n", h->vals_size);
     }
 
     size_t keys_cap() {
@@ -143,13 +144,14 @@ private:
     size_t find_unused_index(size_t hash) {
         assert(h.keys_size() < h.keys_cap());
         size_t index = hash % h.keys_cap();
-        do {
-            Key k = keys[index];
-            if (k.status == KeyStatus::Unused) {
-                return index;
-            }
-            index = (index + 1) % h.keys_cap(); // linear probing
-        } while(true);
+
+        // linear probing
+        while(keys[index].status == KeyStatus::Used) {
+            // std::printf("INFO: collision %ld\n", index);
+            index = (index + 1) % h.keys_cap();
+        }
+
+        return index;
     }
 
     void expand(size_t keys_cap) {
@@ -158,6 +160,8 @@ private:
 
         size_t old_size = h.keys_cap() * sizeof(Key);
         size_t new_size = keys_cap * sizeof(Key);
+
+        // std::printf("INFO: Expand keys cap: %ld\n", new_size);
 
         if (ftruncate(fd, new_size) == -1) {
             throw std::system_error(errno, std::generic_category(), "keys ftruncate");
@@ -174,10 +178,16 @@ private:
 
         for (auto k : all_keys) {
             size_t index = find_unused_index(k.hash);
-            // std::printf("INFO: Add key %s at index: %ld, keys cap %ld\n", key.c_str(), index, h.keys_cap());
+            // std::printf("INFO: Add key %ld at index: %ld\n", k.hash, index);
             auto key = Key{KeyStatus::Used, k.hash, k.key_off, k.val_off};
 
             std::memcpy(keys + index, &key, sizeof(Key));
+        }
+    }
+
+    void ensure_cap(size_t cap_needed) {
+        if (h.keys_cap() <= cap_needed) {
+            expand(cap_needed);
         }
     }
 public:
@@ -209,7 +219,8 @@ public:
         size_t hash = get_hash(key);
 
         size_t index = find_unused_index(hash);
-        // std::printf("INFO: Add key %s at index: %ld, keys cap %ld\n", key.c_str(), index, h.keys_cap());
+
+        // std::printf("INFO: Add key %s at index: %ld, hash %ld\n", key.data(), index, hash);
         auto k = Key{KeyStatus::Used, hash, key_off, val_off};
         std::memcpy(keys + index, &k, sizeof(Key));
         h.inc_keys();
@@ -230,26 +241,17 @@ public:
     std::optional<Key*> find(std::string_view key, T is_same_key) {
         size_t hash = get_hash(key);
         size_t index = hash % h.keys_cap();
-        Key* k = at(index);
+
+        Key* k = &keys[index];
+
         while(k->status == KeyStatus::Used) {
-            if (k->hash == hash) {
-                if (is_same_key(k)) {
-                    return k;
-                }
-                index = (index + 1) % h.keys_cap();
-                k = &keys[index];
+            if (k->hash == hash && is_same_key(k)) {
+                return k;
             }
-            else {
-                return std::nullopt;
-            }
+            index = (index + 1) % h.keys_cap();
+            k = &keys[index];
         }
         return std::nullopt;
-    }
-
-    void ensure_cap(size_t cap_needed) {
-        if (h.keys_cap() <= cap_needed) {
-            expand(cap_needed);
-        }
     }
 };
 
@@ -274,6 +276,13 @@ private:
 
         h.set_vals_cap(vals_cap);
     }
+
+
+    void ensure_cap(size_t val_cap_needed) {
+        if (h.vals_cap() < val_cap_needed) {
+            expand(val_cap_needed);
+        }
+    }
 public:
     FileVals(const std::string dir, FileHeader& _h) : h(_h) {
         std::string file_path = dir + "/vals.bin";
@@ -293,22 +302,19 @@ public:
         vals = static_cast<char*>(data);
     }
 
-    size_t add(const std::string& val) {
+    size_t add(std::string_view val) {
+        if (h.vals_size() * 10 / h.vals_cap() >= 7) {
+            ensure_cap(h.vals_cap() * 2);
+        }
+
         std::size_t bytes_to_write = val.size() + 1; // +1 is for'\0' terminated
         assert(h.vals_size() + bytes_to_write <= h.vals_cap());
 
         size_t val_off = h.vals_size();
-        // std::printf("ADD off: %s %ld\n", val.data(), val_off);
-        std::memcpy(vals + val_off, val.c_str(), bytes_to_write);
+        std::memcpy(&vals[val_off], val.data(), bytes_to_write);
         h.inc_vals_size_by(bytes_to_write);
 
         return val_off;
-    }
-
-    void ensure_cap(size_t val_cap_needed) {
-        if (h.vals_cap() < val_cap_needed) {
-            expand(val_cap_needed * 2);
-        }
     }
 
     std::string_view get_by_off(size_t off) {
@@ -324,10 +330,7 @@ private:
 public:
     FileHash(const std::string& dir) : h(dir), ks(dir, h), vs(dir, h) {}
 
-    void set(const std::string& key, const std::string& val) {
-        size_t val_cap_needed = h.vals_size() + key.size() + val.size() + 2;
-        vs.ensure_cap(val_cap_needed);
-
+    void set(std::string_view key, std::string_view val) {
         auto k = ks.find(key, [key, this](Key* k) {
             return key == vs.get_by_off(k->key_off);
         });
