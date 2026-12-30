@@ -9,9 +9,29 @@
 #include <cassert>
 #include <optional>
 
+struct Header {
+    size_t keys_cap;
+    size_t keys_size;
 
-const size_t init_keys_cap = 2;
-const size_t init_vals_cap = 4; // bytes
+    size_t vals_cap;
+    size_t vals_size;
+};
+
+enum class KeyStatus {
+    Unused,
+    Used,
+    // Deleted,
+};
+
+struct Key {
+    KeyStatus status;
+    size_t hash;
+    size_t key_off;
+    size_t val_off;
+};
+
+const size_t init_keys_cap = 128; // 4096 / sizeof(Key) depends on key size
+const size_t init_vals_cap = 4096; // bytes
 
 static_assert(init_keys_cap > 0);
 static_assert(init_vals_cap > 0);
@@ -50,27 +70,6 @@ size_t ensure_file_size(int fd, size_t expected_size) {
     }
     return actual_size;
 }
-
-struct Header {
-    size_t keys_cap;
-    size_t keys_size;
-
-    size_t vals_cap;
-    size_t vals_size;
-};
-
-enum class KeyStatus {
-    Unused,
-    Used,
-    // Deleted,
-};
-
-struct Key {
-    KeyStatus status;
-    size_t hash;
-    size_t key_off;
-    size_t val_off;
-};
 
 class FileHeader {
 private:
@@ -202,8 +201,7 @@ public:
     void add(std::string_view key, size_t key_off, size_t val_off) {
         // if ((float)h.keys_size() / (float)h.keys_cap() >= 0.7) {
         if (h.keys_size() * 10 / h.keys_cap() >= 7) {
-            size_t key_cap_needed = h.keys_size() + 1;
-            ensure_cap(key_cap_needed * 2);            
+            ensure_cap(h.keys_cap() * 2);
         }
 
         assert(h.keys_size() < h.keys_cap());

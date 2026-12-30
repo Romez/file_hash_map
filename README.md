@@ -7,6 +7,5 @@ Append-only value storage
 Dynamic resizing with ftruncate + mremap, including rehashing
 
 Linux only
- 
-- [ ] Use 4k expand
+
 - [ ] Thread safety. Try to avoid mutexes.
