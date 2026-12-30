@@ -141,7 +141,7 @@ private:
         return keys + index;
     }
 
-    size_t get_unused_index(size_t hash) {
+    size_t find_unused_index(size_t hash) {
         assert(h.keys_size() < h.keys_cap());
         size_t index = hash % h.keys_cap();
         do {
@@ -174,7 +174,7 @@ private:
         std::memset(data, 0, new_size);
 
         for (auto k : all_keys) {
-            size_t index = get_unused_index(k.hash);
+            size_t index = find_unused_index(k.hash);
             // std::printf("INFO: Add key %s at index: %ld, keys cap %ld\n", key.c_str(), index, h.keys_cap());
             auto key = Key{KeyStatus::Used, k.hash, k.key_off, k.val_off};
 
@@ -200,14 +200,19 @@ public:
     }
 
     void add(std::string_view key, size_t key_off, size_t val_off) {
+        // if ((float)h.keys_size() / (float)h.keys_cap() >= 0.7) {
+        if (h.keys_size() * 10 / h.keys_cap() >= 7) {
+            size_t key_cap_needed = h.keys_size() + 1;
+            ensure_cap(key_cap_needed * 2);            
+        }
+
         assert(h.keys_size() < h.keys_cap());
 
         size_t hash = get_hash(key);
 
-        size_t index = get_unused_index(hash);
+        size_t index = find_unused_index(hash);
         // std::printf("INFO: Add key %s at index: %ld, keys cap %ld\n", key.c_str(), index, h.keys_cap());
         auto k = Key{KeyStatus::Used, hash, key_off, val_off};
-
         std::memcpy(keys + index, &k, sizeof(Key));
         h.inc_keys();
     }
@@ -227,20 +232,25 @@ public:
     std::optional<Key*> find(std::string_view key, T is_same_key) {
         size_t hash = get_hash(key);
         size_t index = hash % h.keys_cap();
-        auto k = at(index);
+        Key* k = at(index);
         while(k->status == KeyStatus::Used) {
-            if (k->hash == hash && is_same_key(k)) {
-                return k;
+            if (k->hash == hash) {
+                if (is_same_key(k)) {
+                    return k;
+                }
+                index = (index + 1) % h.keys_cap();
+                k = &keys[index];
             }
-            index = (index + 1) % h.keys_cap();
-            k = at(index);
+            else {
+                return std::nullopt;
+            }
         }
         return std::nullopt;
     }
 
     void ensure_cap(size_t cap_needed) {
         if (h.keys_cap() <= cap_needed) {
-            expand(cap_needed * 2);
+            expand(cap_needed);
         }
     }
 };
@@ -328,9 +338,6 @@ public:
             (*k)->val_off = val_off;
         }
         else {
-            size_t key_cap_needed = h.keys_size() + 1;
-            ks.ensure_cap(key_cap_needed);
-
             size_t key_off = vs.add(key);
             size_t val_off = vs.add(val);
 
@@ -361,7 +368,7 @@ public:
         std::vector<std::pair<std::string_view, std::string_view>> result;
         for (const auto& k : ks.get_keys()) {
             auto kv = std::make_pair(vs.get_by_off(k.key_off), vs.get_by_off(k.val_off));
-            result.push_back(std::move(kv));
+            result.push_back(kv);
         }
         return result;
     }
