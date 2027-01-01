@@ -21,7 +21,6 @@ struct Header {
 enum class KeyStatus {
     Unused,
     Used,
-    // Deleted,
 };
 
 struct Key {
@@ -31,11 +30,11 @@ struct Key {
     size_t val_off;
 };
 
-const size_t init_keys_cap = 128; // 4096 / sizeof(Key)
-const size_t init_vals_cap = 4096; // bytes
+constexpr size_t page_size = 4096; // bytes
+constexpr size_t init_keys_cap = page_size / sizeof(Key); 
 
 static_assert(init_keys_cap > 0);
-static_assert(init_vals_cap > 0);
+static_assert(page_size > 0);
 
 void ensure_dir(std::string_view dir_path) {
     if (std::filesystem::create_directories(dir_path)) {
@@ -198,7 +197,7 @@ public:
             ensure_file_size(fd, sizeof(Key) * init_keys_cap);
 
             h.set_keys_cap(init_keys_cap);
-            std::printf("INFO: Init keys capacity: %ld\n", init_keys_cap);
+            // std::printf("INFO: Init keys capacity: %ld\n", init_keys_cap);
         }
 
         void* data = mmap(NULL, h.keys_cap() * sizeof(Key), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -277,7 +276,6 @@ private:
         h.set_vals_cap(vals_cap);
     }
 
-
     void ensure_cap(size_t val_cap_needed) {
         if (h.vals_cap() < val_cap_needed) {
             expand(val_cap_needed);
@@ -288,11 +286,11 @@ public:
         std::string file_path = dir + "/vals.bin";
         fd = ensure_file(file_path);
 
-        if (h.vals_cap() < init_vals_cap) {
-            ensure_file_size(fd, init_vals_cap);
+        if (h.vals_cap() < page_size) {
+            ensure_file_size(fd, page_size);
 
-            h.set_vals_cap(init_vals_cap);
-            std::printf("INFO: Init vals capacity: %ld\n", init_vals_cap);
+            h.set_vals_cap(page_size);
+            // std::printf("INFO: Init vals capacity: %ld\n", page_size);
         }
 
         void* data = mmap(NULL, h.vals_cap(), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -304,7 +302,7 @@ public:
 
     size_t add(std::string_view val) {
         if (h.vals_size() * 10 / h.vals_cap() >= 7) {
-            ensure_cap(h.vals_cap() * 2);
+            ensure_cap(h.vals_cap() + page_size);
         }
 
         std::size_t bytes_to_write = val.size() + 1; // +1 is for'\0' terminated
