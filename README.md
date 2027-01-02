@@ -6,6 +6,4 @@ Separate files for metadata (header), the hash index and string data
 Append-only value storage
 Dynamic resizing with ftruncate + mremap, including rehashing
 
-Linux only
-
 - [ ] Thread safety. Try to avoid mutexes.

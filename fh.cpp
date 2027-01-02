@@ -166,14 +166,27 @@ private:
             throw std::system_error(errno, std::generic_category(), "keys ftruncate");
         }
 
-        void* data = mremap(keys, old_size, new_size, MREMAP_MAYMOVE);
-        if (data == MAP_FAILED) {
-            throw std::system_error(errno, std::generic_category(), "keys mremap");
-        }
+        #if defined(__linux__)
+            void* data = mremap(keys, old_size, new_size, MREMAP_MAYMOVE);
+            if (data == MAP_FAILED) {
+                throw std::system_error(errno, std::generic_category(), "keys mremap");
+            }
+        #elif defined(__APPLE__)
+            if (munmap(keys, old_size) == -1) {
+                throw std::system_error(errno, std::generic_category(), "keys munmap");
+            }
+            void* data = mmap(NULL, new_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (data == MAP_FAILED) {
+                throw std::system_error(errno, std::generic_category(), "keys mmap");
+            }
+        #else
+            #error "Unsupported platform"
+        #endif
+
         keys = static_cast<Key*>(data);
 
         h.set_keys_cap(keys_cap);
-        std::memset(data, 0, new_size);
+        std::memset(keys, 0, new_size);
 
         for (auto k : all_keys) {
             size_t index = find_unused_index(k.hash);
@@ -260,20 +273,33 @@ private:
     int fd;
     char* vals;
 
-    void expand(size_t vals_cap) {
-        assert(h.vals_cap() < vals_cap);
-        if (ftruncate(fd, vals_cap) == -1) {
+    void expand(size_t new_size) {
+        size_t old_size = h.vals_cap();
+        assert(old_size < new_size);
+        if (ftruncate(fd, new_size) == -1) {
             throw std::system_error(errno, std::generic_category(), "vals ftruncate");
         }
 
-        void* data = mremap(vals, h.vals_cap(), vals_cap, MREMAP_MAYMOVE);
-        if (data == MAP_FAILED) {
-            throw std::system_error(errno, std::generic_category(), "vals mremap");
-        }
+        #if defined(__linux__)
+            void* data = mremap(vals, old_size, new_size, MREMAP_MAYMOVE);
+            if (data == MAP_FAILED) {
+                throw std::system_error(errno, std::generic_category(), "vals mremap");
+            }
+        #elif defined(__APPLE__)
+            if (munmap(vals, old_size) == -1) {
+                throw std::system_error(errno, std::generic_category(), "vals munmap");
+            }
+            void* data = mmap(NULL, new_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (data == MAP_FAILED) {
+                throw std::system_error(errno, std::generic_category(), "vals mmap");
+            }
+        #else
+            #error "Unsupported platform"
+        #endif
 
         vals = static_cast<char*>(data);
 
-        h.set_vals_cap(vals_cap);
+        h.set_vals_cap(new_size);
     }
 
     void ensure_cap(size_t val_cap_needed) {
@@ -286,9 +312,8 @@ public:
         std::string file_path = dir + "/vals.bin";
         fd = ensure_file(file_path);
 
-        if (h.vals_cap() < page_size) {
+        if (!h.vals_cap()) {
             ensure_file_size(fd, page_size);
-
             h.set_vals_cap(page_size);
             // std::printf("INFO: Init vals capacity: %ld\n", page_size);
         }
